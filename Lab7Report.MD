@@ -416,17 +416,94 @@ student@CsnKhai:~$
 
 1. Створення скрипту та перевірка роботи на тестових директоріях
 
+Вміст третього файлу:
+
+```
+#!/bin/bash
+
+# ------------------------------------------------------------------------------
+# ПЕРЕВІРКА АРГУМЕНТІВ ТА ШЛЯХІВ
+# ------------------------------------------------------------------------------
+# Перевіряємо, чи передано рівно два параметри:
+#   $1 — шлях до директорії, що синхронізується (джерело)
+#   $2 — шлях до директорії, де зберігатимуться копії файлів (призначення)
+if [ $# -ne 2 ]; then
+    echo "Використання: $0 <шлях_до_джерела> <шлях_до_бекапу>"
+    exit 1 # Завершуємо скрипт з кодом помилки 1
+fi
+
+# Прибираємо зайвий кінцевий слеш "/" (якщо він є), щоб уникнути неоднозначностей у шляхах
+SRC_DIR="${1%/}"
+DST_DIR="${2%/}"
+LOG_FILE="/var/log/backup_sync.log"
+
+# Якщо у поточного користувача немає прав на запис у /var/log (наприклад, запуск не через sudo),
+# перенаправляємо лог-файл у домашню директорію користувача ($HOME/backup_sync.log)
+if [ ! -w "$(dirname "$LOG_FILE")" ] && [ ! -w "$LOG_FILE" ]; then
+    LOG_FILE="$HOME/backup_sync.log"
+fi
+
+# Перевіряємо, чи існує директорія-джерело (-d перевіряє наявність каталогу)
+if [ ! -d "$SRC_DIR" ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ПОМИЛКА: Директорія джерела '$SRC_DIR' не існує." >> "$LOG_FILE"
+    exit 1
+fi
+
+# Якщо директорія для резервних копій ще не створена — створюємо її разом із батьківськими каталогами (-p)
+if [ ! -d "$DST_DIR" ]; then
+    mkdir -p "$DST_DIR"
+fi
+
+# ------------------------------------------------------------------------------
+# СИНХРОНІЗАЦІЯ ДАНИХ ТА ЛОГУВАННЯ ОПЕРАЦІЙ
+# ------------------------------------------------------------------------------
+# Запускаємо rsync для синхронізації:
+#   -a               : режим архівування (рекурсивне копіювання зі збереженням прав, власників, дат тощо)
+#   --delete         : видаляє в директорії бекапу файли, яких більше немає в директорії-джерелі
+#   --itemize-changes: виводить детальний код зміни для кожного обробленого файлу/каталогу
+# Результат передаємо через конвеєр (|) у цикл while, який читає кожен рядок без обрізання пробілів (IFS= read -r line)
+rsync -a --delete --itemize-changes "$SRC_DIR/" "$DST_DIR/" | while IFS= read -r line; do
+    # Формуємо поточну мітку часу у форматі РРРР-ММ-ДД ГГ:ХВ:СС
+    TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
+
+    # Якщо рядок починається з "*deleting", файл було видалено з директорії бекапу
+    if [[ "$line" == \*deleting* ]]; then
+        # Відрізаємо префікс "*deleting   ", щоб отримати чисте ім'я видаленого файлу
+        FILENAME="${line#\*deleting   }"
+        echo "[$TIMESTAMP] ВИДАЛЕНО: $FILENAME" >> "$LOG_FILE"
+
+    # Якщо рядок починається з ">f+++++++++", це абсолютно новий файл, скопійований у бекап уперше
+    elif [[ "$line" == \>f+++++++++* ]]; then
+        # Відрізаємо перші 12 символів службового коду rsync та пробілу, залишаючи ім'я файлу
+        FILENAME="${line:12}"
+        echo "[$TIMESTAMP] ДОДАНО: $FILENAME" >> "$LOG_FILE"
+
+    # Якщо рядок починається з ">f" (але не збігся з попереднім шаблоном), існуючий файл було оновлено
+    elif [[ "$line" == \>f* ]]; then
+        FILENAME="${line:12}"
+        echo "[$TIMESTAMP] ОНОВЛЕНО: $FILENAME" >> "$LOG_FILE"
+
+    # Якщо рядок починається з "cd+++++++++", у директорії бекапу створено нову піддиректорію
+    elif [[ "$line" == cd+++++++++* ]]; then
+        DIRNAME="${line:12}"
+        echo "[$TIMESTAMP] СТВОРЕНО ДИРЕКТОРІЮ: $DIRNAME" >> "$LOG_FILE"
+    fi
+done
+```
+
 Створено тестові каталоги `~/source_dir` та `~/backup_dir`, після чого виконано запуск скрипту та перевірено вміст лог-файлу
 
 ```
+student@CsnKhai:~$ chmod +x backup_sync.sh
 student@CsnKhai:~$ mkdir -p ~/source_dir ~/backup_dir
 student@CsnKhai:~$ echo "test data" > ~/source_dir/note.txt
 student@CsnKhai:~$ ./backup_sync.sh ~/source_dir ~/backup_dir
 student@CsnKhai:~$ rm ~/source_dir/note.txt
 student@CsnKhai:~$ ./backup_sync.sh ~/source_dir ~/backup_dir
 student@CsnKhai:~$ cat ~/backup_sync.log
-[2026-12-04 01:05:01] ДОДАНО: note.txt
-[2026-12-04 01:06:01] ВИДАЛЕНО: note.txt
+[2026-12-03 23:39:29] ДОДАНО: note.txt
+[2026-12-03 23:39:52] ВИДАЛЕНО: note.txt
+student@CsnKhai:~$
 ```
 
 2. Додавання завдання до crontab із запуском щохвилини
@@ -434,6 +511,29 @@ student@CsnKhai:~$ cat ~/backup_sync.log
 Відкрито планувальник завдань (`crontab -e`) та додано рядок для запуску скрипту кожну хвилину з абсолютними шляхами
 
 ```
+# Edit this file to introduce tasks to be run by cron.
+#
+# Each task to run has to be defined through a single line
+# indicating with different fields when the task will be run
+# and what command to run for the task
+#
+# To define the time you can provide concrete values for
+# minute (m), hour (h), day of month (dom), month (mon),
+# and day of week (dow) or use '*' in these fields (for 'any').#
+# Notice that tasks will be started based on the cron's system
+# daemon's notion of time and timezones.
+#
+# Output of the crontab jobs (including errors) is sent through
+# email to the user the crontab file belongs to (unless redirected).
+#
+# For example, you can run a backup of all your user accounts
+# at 5 a.m every week with:
+# 0 5 * * 1 tar -zcf /var/backups/home.tgz /home/
+#
+# For more information see the manual pages of crontab(5) and cron(8)
+#
+# m h  dom mon dow   command
+
 * * * * * /home/student/backup_sync.sh /home/student/source_dir /home/student/backup_dir
 ```
 
@@ -441,7 +541,67 @@ student@CsnKhai:~$ cat ~/backup_sync.log
 
 ```
 student@CsnKhai:~$ crontab -l
+# Edit this file to introduce tasks to be run by cron.
+#
+# Each task to run has to be defined through a single line
+# indicating with different fields when the task will be run
+# and what command to run for the task
+#
+# To define the time you can provide concrete values for
+# minute (m), hour (h), day of month (dom), month (mon),
+# and day of week (dow) or use '*' in these fields (for 'any').#
+# Notice that tasks will be started based on the cron's system
+# daemon's notion of time and timezones.
+#
+# Output of the crontab jobs (including errors) is sent through
+# email to the user the crontab file belongs to (unless redirected).
+#
+# For example, you can run a backup of all your user accounts
+# at 5 a.m every week with:
+# 0 5 * * 1 tar -zcf /var/backups/home.tgz /home/
+#
+# For more information see the manual pages of crontab(5) and cron(8)
+#
+# m h  dom mon dow   command
 * * * * * /home/student/backup_sync.sh /home/student/source_dir /home/student/backup_dir
+student@CsnKhai:~$ 
+```
+
+Тест додавання та видалення файлу за розкладом (раз на хвилину):
+
+Спочатку я створив новий файл у ~/source_dir:
+
+```
+student@CsnKhai:~$ echo "hello cron" > ~/source_dir/cron_test.txt
+```
+
+Потім через 1 хвилину (щоб спрацював cron) перевірив лог та папку бекапу:
+
+```
+student@CsnKhai:~$ ls -la ~/backup_dir
+total 12
+drwxrwxr-x 2 student student 4096 Dec  3 23:47 .
+drwxr-xr-x 7 student student 4096 Dec  3 23:41 ..
+-rw-rw-r-- 1 student student   11 Dec  3 23:47 cron_test.txt
+student@CsnKhai:~$ cat ~/backup_sync.log
+[2026-12-03 23:39:29] ДОДАНО: note.txt
+[2026-12-03 23:39:52] ВИДАЛЕНО: note.txt
+[2026-12-03 23:48:01] ДОДАНО: cron_test.txt
+student@CsnKhai:~$
+```
+
+У логу з'явився запис про додавання cron_test.txt.
+
+Після цього я видалив файл із ~/source_dir, знову зачекав 1 хвилину і ще раз перевірив лог:
+
+```
+student@CsnKhai:~$ rm ~/source_dir/cron_test.txt
+student@CsnKhai:~$ cat ~/backup_sync.log
+[2026-12-03 23:39:29] ДОДАНО: note.txt
+[2026-12-03 23:39:52] ВИДАЛЕНО: note.txt
+[2026-12-03 23:48:01] ДОДАНО: cron_test.txt
+[2026-12-03 23:53:01] ВИДАЛЕНО: cron_test.txt
+student@CsnKhai:~$
 ```
 
 Отриманий результат: резервне копіювання та логування операцій додавання/видалення файлів працюють коректно, а завдання додано до `crontab` із періодичністю раз на хвилину.
@@ -450,6 +610,6 @@ student@CsnKhai:~$ crontab -l
 
 ### Висновки:
 
-У ході виконання домашнього завдання з адміністрування Linux за допомогою bash було розроблено та практично перевірено три скрипти: мережевий сканер із функціями для виводу довідки, пошуку хостів у підмережі та перегляду відкритих TCP-портів, аналізатор логів Apache на базі `awk`, а також скрипт синхронізації й резервного копіювання з веденням логу та запуском щохвилини через `crontab`.
+У ході виконання лабораторного завдання з адміністрування Linux за допомогою bash було розроблено та практично перевірено три скрипти: мережевий сканер із функціями для виводу довідки, пошуку хостів у підмережі та перегляду відкритих TCP-портів, аналізатор логів Apache на базі `awk`, а також скрипт синхронізації й резервного копіювання з веденням логу та запуском щохвилини через `crontab`.
 
-Усі завдання реалізовано та протестовано у середовищі Linux, що дозволило на практиці закріпити навички роботи з мережевими утилітами, обробкою текстових логів і автоматизацією рутинних адміністративних задач.
+Усі завдання реалізовано та протестовано у середовищі Linux, що дозволило на практиці закріпити навички роботи з мережевими утилітами, обробкою текстових логів і автоматизацією рутинних адміністративних задач. Це було дуже цікаво
